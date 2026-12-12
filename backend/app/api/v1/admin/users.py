@@ -148,7 +148,7 @@ async def list_users(
     sort: str | None = None,
 ):
     """`activity`: active = traded (a live fill) in the last 7 days,
-    inactive = not. `sort`: funds_desc / funds_asc (balance = available +
+    inactive = not, never = no live fill ever. `sort`: funds_desc / funds_asc (balance = available +
     used margin, the Balance column) or pnl_desc / pnl_asc (this IST week's
     Net P&L, the Weekly P&L column); default newest first."""
     query: dict[str, Any] = {}
@@ -232,7 +232,9 @@ async def list_users(
     else:
         query.update(scope)
     if activity in ("active", "inactive"):
-        and_clauses.append(await _traded_last_week(activity == "active"))
+        and_clauses.append(await _traded(activity == "active", days=7))
+    elif activity == "never":
+        and_clauses.append(await _traded(False))
     if and_clauses:
         query["$and"] = and_clauses
 
@@ -305,11 +307,12 @@ async def list_users(
 _RANKED_SORTS = ("funds_desc", "funds_asc", "pnl_desc", "pnl_asc")
 
 
-async def _traded_last_week(traded: bool) -> dict[str, Any]:
-    """Users with (or without) a live fill in the last 7 days."""
-    ids = await Trade.get_motor_collection().distinct(
-        "user_id", {"executed_at": {"$gte": now_utc() - timedelta(days=7)}, **LIVE_FILL}
-    )
+async def _traded(traded: bool, days: int | None = None) -> dict[str, Any]:
+    """Users with (or without) a live fill in the last `days` days, or ever."""
+    match: dict[str, Any] = dict(LIVE_FILL)
+    if days:
+        match["executed_at"] = {"$gte": now_utc() - timedelta(days=days)}
+    ids = await Trade.get_motor_collection().distinct("user_id", match)
     return {"_id": {"$in" if traded else "$nin": ids}}
 
 
@@ -933,6 +936,7 @@ async def wallet_adjust(
     admin: CurrentAdmin,
 ):
     from app.models.wallet import Wallet
+    from app.services.audit_service import wallet_txn_metadata  # noqa: PLC0415 — edit stays in this endpoint
     from app.utils.decimal_utils import to_decimal as _to_decimal
 
     amt = _to_decimal(payload.amount)
@@ -987,7 +991,7 @@ async def wallet_adjust(
         entity_id=str(txn.id),
         actor_id=admin.id,
         target_user_id=user_id,
-        metadata={"amount": str(payload.amount), "type": payload.transaction_type},
+        metadata=wallet_txn_metadata(txn),
     )
     return APIResponse(data={"transaction_id": str(txn.id), "amount": str(txn.amount)})
 
@@ -1357,7 +1361,7 @@ async def live_trade_stats(
       • equity           — available + used + floating P&L
       • cf_total_eod     — sum of overnight margin needed for every
                            currently-open MIS/NRML position at EOD rates
-      • cf_extra_needed  — max(0, cf_total_eod − wallet free balance)
+      • cf_extra_needed  — max(0, cf_total_eod − equity)
       • weekly_net_pnl   — this IST week's (Mon 00:00 → now) Billing
                            statement Net P&L (tradebook_builder.booked), the
                            Users list's Weekly PnL
@@ -1548,9 +1552,11 @@ async def live_trade_stats(
             }
         )
 
-    free_balance = available + credit_limit
-    cf_extra_needed = max(0.0, cf_total_eod - free_balance)
-    equity = available + used_margin + floating_pnl
+    # The carry is judged on equity, as the EOD rollover judges it. Equity
+    # counts every open position's locked margin and cf_total_eod every open
+    # position's overnight margin, so the two compare like-for-like.
+    equity = float(wallet_service.equity_of(wallet, floating_pnl))
+    cf_extra_needed = max(0.0, cf_total_eod - equity)
 
     return APIResponse(
         data={

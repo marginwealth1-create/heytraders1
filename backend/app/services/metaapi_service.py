@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 from app.core.config import settings
+from app.services.market_hours_service import get_market_hours, is_market_open_by_config
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,22 @@ _STATUS_HEARTBEAT_SEC = 10
 # every minute is what keeps the account throttled.
 _SYNC_BACKOFF_BASE_SEC = 60
 _SYNC_BACKOFF_MAX_SEC = 900
+# A synchronised stream can still stop delivering prices: 2 Dec the broker
+# dropped the terminal at 14:16 UTC, came back, and ours sat on 14:49's prices.
+# No symbol ticking this long while forex trades = reconnect.
+_STREAM_STALE_SEC = 120
+# One subscribe that never answered held that connect for hours, so the
+# keep-alive below (and its stale check) never ran.
+_SUBSCRIBE_TIMEOUT_SEC = 30
+
+async def _forex_open() -> bool:
+    """The platform's own FOREX hours (admin Market Hours): a quiet stream
+    outside them is the weekend, not a dead feed."""
+    try:
+        return is_market_open_by_config(await get_market_hours(), segment_type="FOREX")[0]
+    except Exception:  # noqa: BLE001
+        return True
+
 
 def sync_backoff_sec(consecutive_failures: int) -> float:
     """Seconds to wait before retrying after `n` failed synchronizes."""
@@ -163,20 +180,20 @@ class MetaApiFeed:
         # subscribe on every tick and floods the (isolated) feed process CPU
         # + journal with metaapi_on_demand_subscribe_failed.
         self._unavailable: set[str] = set()
-        # MetaAPI accounts have a HARD per-account cap on concurrent symbol
-        # subscriptions (plan-dependent; the current plan = 25). Exceeding it
-        # makes the SDK's subscription_manager retry the rejected symbol every
-        # ~10s forever with a TooManyRequestsException(429) flood, and the
-        # excess symbols get no MetaAPI tick. We therefore cap our own list a
-        # touch below the account limit; symbols beyond the cap simply fall
-        # back to the Infoway feed (market_data_service._infoway_overlay already
-        # does MetaAPI-first-then-Infoway), so nothing freezes.
-        self._max_symbols: int = int(getattr(settings, "METAAPI_MAX_SYMBOLS", 24) or 24)
+        # Our own ceiling on streamed symbols. MetaAPI sets no symbol cap — it
+        # meters what it streams (31,500 credits / 10 s per account, 2 per
+        # quote: ~1,500 quotes/s) and downgrades a subscription past that.
+        # This was 24 on the belief that the plan allowed 25 (the 429s logged
+        # were "too many undeployed accounts", another limit); with 39
+        # instruments, 15 got no price at all (8 Dec). A symbol past the
+        # ceiling gets no MetaAPI price (Infoway is off).
+        self._max_symbols: int = int(getattr(settings, "METAAPI_MAX_SYMBOLS", 60) or 60)
         self._cap_log_ts = 0.0
         self._task: asyncio.Task[Any] | None = None
         self._status_task: asyncio.Task[Any] | None = None
         self._stop = False
         self._last_rx = 0.0
+        self._connected_at = 0.0
         self._last_error = ""
         # Resolved config — admin row over .env. See load_config().
         self._cfg: dict[str, Any] | None = None
@@ -234,7 +251,7 @@ class MetaApiFeed:
             else bool(getattr(settings, "METAAPI_FEED", False))
         )
         max_symbols = int(getattr(doc, "max_symbols", 0) or 0) or int(
-            getattr(settings, "METAAPI_MAX_SYMBOLS", 24) or 24
+            getattr(settings, "METAAPI_MAX_SYMBOLS", 60) or 60
         )
         alias = dict(getattr(doc, "symbol_map", {}) or {}) or self._resolve_alias()
 
@@ -466,9 +483,14 @@ class MetaApiFeed:
     def _note_sub_error(self, broker: str, err: Exception, log_msg: str) -> None:
         """Classify a subscribe failure. A "symbol does not exist" is EXPECTED
         for non-MetaAPI tokens — memoise it (never retry) and log at debug so
-        it doesn't flood. Anything else is a real problem → warning."""
+        it doesn't flood. Anything else is a real problem → warning.
+
+        Only a symbol missing from the broker's own list is memoised: a
+        "not found" for one it lists is a passing upstream error (Nov 30 to
+        Dec 2 every symbol was memoised that way, so 0 of 24 streamed and
+        Connect never retried them)."""
         text = str(err).lower()
-        if "does not exist" in text or "not found" in text:
+        if ("does not exist" in text or "not found" in text) and broker not in self._broker_symbols:
             self._unavailable.add(broker)
             logger.debug("%s %s: not offered by broker (memoised)", log_msg, broker)
         else:
@@ -636,22 +658,21 @@ class MetaApiFeed:
             if broker in self._unavailable or self._looks_non_metaapi(sym):
                 continue
             if sym not in self._symbols:
-                # Respect the account subscription cap — a new symbol beyond it
-                # would 429-flood; it falls back to Infoway instead (no freeze).
+                # Our symbol ceiling (see _max_symbols).
                 if len(self._symbols) >= self._max_symbols:
                     now = time.time()
                     if now - self._cap_log_ts > 60:
                         self._cap_log_ts = now
                         logger.info(
                             "metaapi_subscription_cap_reached max=%d skipping=%s "
-                            "(uses Infoway fallback)", self._max_symbols, sym
+                            "(no MetaAPI price for it)", self._max_symbols, sym
                         )
                     continue
                 self._symbols.append(sym)
             if self._conn is None or not self._connected:
                 continue  # will be picked up by the startup subscribe on connect
             try:
-                await self._conn.subscribe_to_market_data(broker)
+                await self._conn.subscribe_to_market_data(broker, wait_for_quote=False)
             except Exception as e:  # noqa: BLE001
                 self._note_sub_error(broker, e, "metaapi_on_demand_subscribe_failed")
 
@@ -791,7 +812,8 @@ class MetaApiFeed:
         await self._refresh_broker_symbols()
         self._connected = True
         self._last_error = ""
-        self._last_rx = time.monotonic()
+        self._last_rx = time.time()  # status() ages it against time.time()
+        self._connected_at = self._last_rx
         logger.info("metaapi_connected account=%s", acc_id)
         await self._publish_status()
 
@@ -801,7 +823,13 @@ class MetaApiFeed:
             if broker in self._unavailable or self._looks_non_metaapi(s):
                 continue
             try:
-                await self._conn.subscribe_to_market_data(broker)
+                # The request only, not its first quote: a symbol whose market is
+                # shut (US stocks overnight, metals' daily break) has none to send
+                # and held its subscribe the full timeout.
+                await asyncio.wait_for(
+                    self._conn.subscribe_to_market_data(broker, wait_for_quote=False),
+                    _SUBSCRIBE_TIMEOUT_SEC,
+                )
                 _sub_count += 1
             except Exception as e:  # noqa: BLE001
                 self._note_sub_error(broker, e, "metaapi_subscribe_failed")
@@ -809,7 +837,8 @@ class MetaApiFeed:
         logger.info("metaapi_subscribed symbols=%d", _sub_count)
 
         # Keep the connection alive; the SDK streams into terminal_state in the
-        # background. Bail out (→ reconnect) if it desynchronises.
+        # background. Bail out (→ reconnect) if it desynchronises, or if it
+        # stays "synchronised" with no price moving while forex trades.
         while not self._stop:
             await asyncio.sleep(5)
             await self._publish_status()
@@ -819,6 +848,26 @@ class MetaApiFeed:
                     return
             except Exception:
                 return
+            stale = self._stream_stale_sec()
+            if stale is not None and await _forex_open():
+                # "timed out" puts the retry on the sync backoff ladder.
+                raise RuntimeError(f"price stream timed out: no broker tick for {int(stale)}s")
+
+    def _stream_stale_sec(self, now: float | None = None) -> float | None:
+        """Seconds since the newest broker tick on any of our symbols (since
+        connecting, if none has ticked), once past _STREAM_STALE_SEC."""
+        now = time.time() if now is None else now
+        newest = self._connected_at
+        ts = getattr(self._conn, "terminal_state", None)
+        for s in self._symbols:
+            try:
+                t = ((ts.price(symbol=self._mt_symbol(s)) if ts else None) or {}).get("time")
+            except Exception:  # noqa: BLE001, S112 — one symbol's price, the rest still count
+                continue
+            if t is not None and hasattr(t, "timestamp"):
+                newest = max(newest, t.timestamp())
+        age = now - newest
+        return age if age > _STREAM_STALE_SEC else None
 
 
     async def cmd_listener(self) -> None:

@@ -1,9 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
-  ArrowDownToLine,
   ArrowUpRight,
   Briefcase,
   ChevronRight,
@@ -18,9 +17,8 @@ import {
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useAuthStore } from "@/stores/authStore";
-import { DashboardAPI, OrderAPI, PositionAPI, WalletAPI } from "@/lib/api";
+import { DashboardAPI, OrderAPI, PositionAPI } from "@/lib/api";
 import { cn, formatINR, formatPrice, pnlColor } from "@/lib/utils";
-import { AddFundsWizard } from "@/components/wallet/AddFundsWizard";
 import { MarketOverview } from "@/components/trading/MarketOverview";
 import { TopMovers } from "@/components/trading/TopMovers";
 import { SymbolAvatar } from "@/components/common/SymbolAvatar";
@@ -58,18 +56,6 @@ export default function DashboardPage() {
     queryFn: () => PositionAPI.pnlSummary(),
     refetchInterval: 5000,
   });
-
-  // Add-funds wizard — same 4-step flow as the Wallet page, opened straight
-  // from the home Deposit quick-action so users don't have to hop to /wallet.
-  const qc = useQueryClient();
-  const [depositOpen, setDepositOpen] = useState(false);
-  const { data: companyBanks } = useQuery({
-    queryKey: ["company-banks"],
-    queryFn: () => WalletAPI.companyBanks(),
-    staleTime: 5 * 60_000,
-  });
-  const defaultBank =
-    companyBanks?.find((b: any) => b.is_default) ?? companyBanks?.[0];
 
   const wallet = summary?.wallet ?? {};
   const portfolio =
@@ -148,12 +134,6 @@ export default function DashboardPage() {
               </div>
             )}
           </div>
-          <button
-            onClick={() => setDepositOpen(true)}
-            className="hidden shrink-0 items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-semibold backdrop-blur transition hover:bg-white/25 sm:inline-flex"
-          >
-            <ArrowDownToLine className="size-3.5" /> Add funds
-          </button>
         </div>
 
         {/* Inline mini-stats — 2 columns (Available + Used margin).
@@ -178,27 +158,13 @@ export default function DashboardPage() {
         </div>
       </section>
 
-      {/* ── Quick actions ─────────────────────────────────────── */}
-      <section className="grid grid-cols-4 gap-2 sm:gap-3">
-        <QuickAction onClick={() => setDepositOpen(true)} icon={ArrowDownToLine} label="Deposit" />
+      {/* ── Quick actions (no Deposit — operator, 10 Dec: the admin does
+          every deposit / withdrawal with Add Fund / Deduct Fund) ── */}
+      <section className="grid grid-cols-3 gap-2 sm:gap-3">
         <QuickAction href="/option-chain" icon={Table2} label="Options" />
         <QuickAction href="/positions" icon={Briefcase} label="Position" />
         <QuickAction href="/marketwatch" icon={LineChart} label="Market" />
       </section>
-
-      {/* Add-funds 4-step wizard — same flow as the Wallet page. */}
-      <AddFundsWizard
-        open={depositOpen}
-        onClose={() => setDepositOpen(false)}
-        companyBanks={(companyBanks as any[]) ?? []}
-        payeeName={defaultBank?.account_holder}
-        onSuccess={() => {
-          qc.invalidateQueries({ queryKey: ["dashboard"] });
-          qc.invalidateQueries({ queryKey: ["my-deposits"] });
-          qc.invalidateQueries({ queryKey: ["wallet-summary"] });
-          qc.invalidateQueries({ queryKey: ["wallet-txns"] });
-        }}
-      />
 
       {/* ── Mobile: live market overview (replaces the stat tiles) ──
           Phones get a live, color-coded market snapshot in place of the

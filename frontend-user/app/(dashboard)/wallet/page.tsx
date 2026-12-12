@@ -25,8 +25,6 @@ import {
 } from "lucide-react";
 import { WalletAPI } from "@/lib/api";
 import { API_URL } from "@/lib/constants";
-import { useAuthStore } from "@/stores/authStore";
-import { DemoUpgradeDialog } from "@/components/wallet/DemoUpgradeDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -37,11 +35,9 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog";
 import { UpiQR, buildUpiUri } from "@/components/common/UpiQR";
 import { WdRulesBanner } from "@/components/common/WdRulesBanner";
-import { AddFundsWizard } from "@/components/wallet/AddFundsWizard";
 import { BonusCard } from "@/components/wallet/BonusCard";
 import { cn, formatINR, pnlColor } from "@/lib/utils";
 import {
@@ -89,8 +85,6 @@ function UpiLogo({ className }: { className?: string }) {
 
 export default function WalletPage() {
   const qc = useQueryClient();
-  const authUser = useAuthStore((s) => s.user);
-  const isDemo = authUser?.is_demo ?? false;
   const { data: summary } = useQuery({
     queryKey: ["wallet-summary"],
     queryFn: () => WalletAPI.summary(),
@@ -117,7 +111,9 @@ export default function WalletPage() {
     queryFn: () => WalletAPI.myWithdrawals(),
     refetchInterval: 5000,
   });
-  const { data: companyBanks } = useQuery({ queryKey: ["company-banks"], queryFn: () => WalletAPI.companyBanks() });
+  // Not fetched: funds go through the admin (Add Fund / Deduct Fund), so the
+  // company bank details aren't sent to the user's browser at all.
+  const { data: companyBanks } = useQuery({ queryKey: ["company-banks"], queryFn: () => WalletAPI.companyBanks(), enabled: false });
   const { data: myBanks } = useQuery({ queryKey: ["my-banks"], queryFn: () => WalletAPI.myBankAccounts() });
   // Effective withdrawal rules — drives whether bank details are mandatory.
   const { data: wdRulesData } = useQuery({ queryKey: ["user", "wd-rules"], queryFn: () => WalletAPI.wdRules() });
@@ -126,16 +122,6 @@ export default function WalletPage() {
   // ── Dialogs ─────────────────────────────────────────────────────
   const [depositOpen, setDepositOpen] = useState(false);
   const [withdrawOpen, setWithdrawOpen] = useState(false);
-  const [demoUpgradeOpen, setDemoUpgradeOpen] = useState(false);
-
-  function openDeposit() {
-    if (isDemo) { setDemoUpgradeOpen(true); return; }
-    setDepositOpen(true);
-  }
-  function openWithdraw() {
-    if (isDemo) { setDemoUpgradeOpen(true); return; }
-    setWithdrawOpen(true);
-  }
 
   // ── Form state ──────────────────────────────────────────────────
   const [dep, setDep] = useState({
@@ -403,21 +389,6 @@ export default function WalletPage() {
             </div>
             <div className="text-[11px] opacity-80">Wallet · {selectedBank?.account_holder ?? "Hey Traders"}</div>
           </div>
-          <div className="hidden gap-2 sm:flex">
-            <button
-              onClick={openDeposit}
-              className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-primary shadow-sm transition hover:bg-white/90"
-            >
-              <ArrowDownToLine className="size-3.5" /> Add funds
-            </button>
-            <Dialog open={withdrawOpen} onOpenChange={(v) => v ? openWithdraw() : setWithdrawOpen(false)}>
-              <DialogTrigger asChild>
-                <button className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-4 py-2 text-xs font-semibold text-primary-foreground backdrop-blur transition hover:bg-white/25">
-                  <ArrowUpToLine className="size-3.5" /> Withdraw
-                </button>
-              </DialogTrigger>
-            </Dialog>
-          </div>
         </div>
 
         <div className="mt-5 grid grid-cols-3 divide-x divide-white/15 text-center">
@@ -428,30 +399,13 @@ export default function WalletPage() {
       </section>
 
 
-      {/* ── Mobile-only action row (desktop has them in the hero) ── */}
-      <div className="grid grid-cols-2 gap-3 sm:hidden">
-        <Button onClick={openDeposit} className="h-12 rounded-xl">
-          <ArrowDownToLine className="size-4" /> Add funds
-        </Button>
-        <Button onClick={openWithdraw} variant="outline" className="h-12 rounded-xl">
-          <ArrowUpToLine className="size-4" /> Withdraw
-        </Button>
-      </div>
+      {/* No Add funds / Withdraw buttons (operator, 10 Dec): the admin does
+          every deposit and withdrawal with Add Fund / Deduct Fund. */}
 
       {/* ── Stat tiles (totals) ───────────────────────────────── */}
-      <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <section className="grid grid-cols-2 gap-3">
         <StatTile label="Total deposits" value={formatINR(summary?.total_deposits ?? 0)} />
         <StatTile label="Total withdrawals" value={formatINR(summary?.total_withdrawals ?? 0)} />
-        <StatTile
-          label="Pending deposits"
-          value={String((deposits ?? []).filter((d: any) => d.status === "PENDING").length)}
-          hint="awaiting admin approval"
-        />
-        <StatTile
-          label="Pending withdrawals"
-          value={String((withdrawals ?? []).filter((d: any) => d.status === "PENDING").length)}
-          hint="awaiting admin approval"
-        />
       </section>
 
       {/* Bonus credit tile — renders only when the user has bonus credit /
@@ -475,18 +429,8 @@ export default function WalletPage() {
         withdrawals={withdrawals ?? []}
       />
 
-      {/* ── Add funds — 4-step wizard (Amount → UPI app → QR → screenshot) ── */}
-      <AddFundsWizard
-        open={depositOpen}
-        onClose={() => setDepositOpen(false)}
-        companyBanks={(companyBanks as any[]) ?? []}
-        payeeName={selectedBank?.account_holder}
-        onSuccess={() => {
-          qc.invalidateQueries({ queryKey: ["my-deposits"] });
-          qc.invalidateQueries({ queryKey: ["wallet-summary"] });
-          qc.invalidateQueries({ queryKey: ["wallet-txns"] });
-        }}
-      />
+      {/* The deposit wizard and withdrawal form below are switched off (no
+          Add funds / Withdraw on the user side), kept for if it's turned back. */}
       {/* Legacy deposit dialog — disabled, superseded by AddFundsWizard.
           Kept (gated false) so its helpers stay referenced; remove in a
           follow-up cleanup once the wizard is verified live. */}
@@ -714,10 +658,9 @@ export default function WalletPage() {
       )}
 
       {/* ── Demo upgrade dialog ─────────────────────────────── */}
-      <DemoUpgradeDialog open={demoUpgradeOpen} onClose={() => setDemoUpgradeOpen(false)} />
 
-      {/* ── Withdraw dialog ───────────────────────────────────── */}
-      <Dialog open={withdrawOpen} onOpenChange={(v) => v ? openWithdraw() : setWithdrawOpen(false)}>
+      {/* ── Withdraw dialog (off — no Withdraw on the user side) ── */}
+      <Dialog open={false}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Withdraw funds</DialogTitle>
@@ -1142,7 +1085,7 @@ function TransactionsFeed({
               ? "Deposits and admin credits will show here."
               : filter === "out"
                 ? "Withdrawals and admin debits will show here."
-                : "Use the Add funds / Withdraw buttons above to get started."}
+                : "Contact your admin to add funds."}
           </div>
         </div>
       ) : (
